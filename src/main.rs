@@ -1,20 +1,21 @@
 mod ascii_art;
 
 use std::{
-    io::{self, stdout, Stdout, Write},
+    io::{self, Stdout, Write, stdout},
     process::exit,
     time::{Duration, Instant},
 };
 
+use chrono::{Local, NaiveTime};
 use clap::Parser;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read},
     execute,
     style::{Print, Stylize},
     terminal::{
-        disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen,
-        LeaveAlternateScreen,
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode, size,
     },
 };
 
@@ -32,25 +33,49 @@ enum Layout {
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
+    /// Duration (hh:mm:ss, mm:ss or ss), or with --at, a clock time (hh, hh:mm or hh:mm:ss)
     time: String,
     message: Option<String>,
+    /// Count down to a time of day (24h, local time) instead of for a duration
+    #[arg(short, long)]
+    at: bool,
 }
 
-fn parse_time(time: &str) -> Result<Time, String> {
-    let parts: Vec<&str> = time.split(':').collect();
-
-    let (h, m, s) = match parts.len() {
-        1 => ("0", "0", parts[0]),
-        2 => ("0", parts[0], parts[1]),
-        3 => (parts[0], parts[1], parts[2]),
+/// Parses `hh:mm:ss`, `mm:ss` or `ss`. With `clock`, a short input starts at
+/// the hour instead: `hh:mm:ss`, `hh:mm` or `hh`.
+fn parse_time(time: &str, clock: bool) -> Result<Time, String> {
+    let (h, m, s) = match time.split(':').collect::<Vec<_>>()[..] {
+        [h, m, s] => (h, m, s),
+        [a, b] if clock => (a, b, "0"),
+        [a, b] => ("0", a, b),
+        [a] if clock => (a, "0", "0"),
+        [a] => ("0", "0", a),
         _ => return Err(format!("Invalid time format: {time}")),
     };
 
-    let h: u64 = h.parse().map_err(|_| format!("Invalid hours '{h}'"))?;
-    let m: u64 = m.parse().map_err(|_| format!("Invalid minutes '{m}'"))?;
-    let s: u64 = s.parse().map_err(|_| format!("Invalid seconds '{s}'"))?;
-
+    let h = h.parse().map_err(|_| format!("Invalid hours '{h}'"))?;
+    let m = m.parse().map_err(|_| format!("Invalid minutes '{m}'"))?;
+    let s = s.parse().map_err(|_| format!("Invalid seconds '{s}'"))?;
     Ok((h, m, s))
+}
+
+/// Seconds from now until the next occurrence of the given local clock time.
+fn seconds_until((h, m, s): Time) -> Result<u64, String> {
+    let target = NaiveTime::from_hms_opt(h as u32, m as u32, s as u32)
+        .filter(|_| h < 24 && m < 60 && s < 60)
+        .ok_or_else(|| format!("Invalid clock time: {h}:{m:02}:{s:02}"))?;
+    let now = Local::now();
+    let mut date = now.date_naive();
+    // Today's occurrence if still ahead, otherwise tomorrow's (skip nonexistent DST times)
+    for _ in 0..3 {
+        if let Some(dt) = date.and_time(target).and_local_timezone(Local).earliest()
+            && dt > now
+        {
+            return Ok((dt - now).num_seconds().max(1) as u64);
+        }
+        date = date.succ_opt().ok_or("Date out of range")?;
+    }
+    Err(format!("Could not resolve clock time: {target}"))
 }
 
 fn digits(mut n: u64) -> Vec<u8> {
@@ -64,29 +89,25 @@ fn digits(mut n: u64) -> Vec<u8> {
             break;
         }
     }
-    if i > 18 {
-        buf[18..].to_vec()
-    } else {
-        buf[i..].to_vec()
-    }
+    if i > 18 { buf[18..].to_vec() } else { buf[i..].to_vec() }
 }
 
 fn choose_layout(
     term_dim: &(u16, u16),
-    h_digits: &Vec<u8>,
-    m_digits: &Vec<u8>,
-    s_digits: &Vec<u8>,
+    h_digits: &[u8],
+    m_digits: &[u8],
+    s_digits: &[u8],
     msg_lines: usize,
 ) -> Layout {
     let mut hl_dim = (0, 0); // hl - horizontal layout
     let mut vl_dim = (0, 0); // vl - vertical layout
 
-    if h_digits.as_slice() != [0, 0] {
+    if h_digits != [0, 0] {
         hl_dim.0 += h_digits.len() * SYMBOL_DIMENSIONS.0 + h_digits.len() - 1 + SYMBOL_DIMENSIONS.0;
         vl_dim.0 += h_digits.len() * SYMBOL_DIMENSIONS.0 + h_digits.len() - 1;
         vl_dim.1 += SYMBOL_DIMENSIONS.1 + 1;
     };
-    if m_digits.as_slice() != [0, 0] {
+    if m_digits != [0, 0] {
         hl_dim.0 += m_digits.len() * SYMBOL_DIMENSIONS.0 + m_digits.len() - 1 + SYMBOL_DIMENSIONS.0;
         vl_dim.0 += h_digits.len() * SYMBOL_DIMENSIONS.0 + h_digits.len() - 1;
         vl_dim.1 += SYMBOL_DIMENSIONS.1 + 1;
@@ -269,12 +290,15 @@ fn draw(
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
-    let (h, m, s) = parse_time(&args.time).unwrap_or_else(|e| {
+    let wait_secs = if args.at {
+        parse_time(&args.time, true).and_then(seconds_until)
+    } else {
+        parse_time(&args.time, false).map(|(h, m, s)| h * 60 * 60 + m * 60 + s)
+    }
+    .unwrap_or_else(|e| {
         eprintln!("Error: {e}");
         exit(1);
     });
-
-    let wait_secs = h * 60 * 60 + m * 60 + s;
     let start_time = Instant::now();
 
     let mut stdout = stdout();

@@ -14,6 +14,8 @@ A terminal-based countdown timer with adaptive layout.
 - Can pause the timer using `SPACE`
 - Accepts `hh:mm:ss`, `mm:ss` or just `ss` time format
 
+- Can count down to a time of day (like an alarm) with `--at` / `-a`
+
 # Installation
 
 ```bash
@@ -27,6 +29,8 @@ cargo install timewatch
 timewatch 1:00:00 "Break in:"
 # Pomodoro
 timewatch 25:00 "Pomodoro Session"
+# Alarm: count down to 07:30 (today, or tomorrow if already passed)
+timewatch --at 7:30 "Wake up"
 # Combine with sounds (or other commands)
 timewatch 10 && play ding.wav
 ```
